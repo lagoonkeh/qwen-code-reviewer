@@ -74,7 +74,9 @@ jobs:
           OLLAMA_IP: ${{ secrets.OLLAMA_TAILSCALE_IP }}
           MODEL: ${{ inputs.model }}
         run: |
-          if ! curl -sS --connect-timeout 10 "http://${OLLAMA_IP}:11434/api/tags" >/dev/null; then
+          OLLAMA_IP=$(echo "$OLLAMA_IP" | tr -d '[:space:]')
+          tailscale ping --c=1 --timeout=5s "$OLLAMA_IP" >/dev/null 2>&1 || true
+          if ! curl -sS --connect-timeout 15 "http://${OLLAMA_IP}:11434/api/tags" >/dev/null; then
             echo "### Local Ollama Unreachable" >> "$GITHUB_STEP_SUMMARY"
             echo "Could not reach \`http://${OLLAMA_IP}:11434\`. Ensure your PC (\`deskie\`) is awake, Ollama is running, and Windows Firewall allows TCP 11434 from \`100.64.0.0/10\`." >> "$GITHUB_STEP_SUMMARY"
             exit 0
