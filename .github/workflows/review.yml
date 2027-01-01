@@ -41,10 +41,15 @@ jobs:
           MAX_CHARS: ${{ inputs.max_diff_chars }}
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
         run: |
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
             git diff "origin/${BASE_REF}...HEAD" -- . ':(exclude)package-lock.json' ':(exclude)pnpm-lock.yaml' ':(exclude)yarn.lock' > /tmp/changes.diff
+          elif [ -n "$BEFORE" ] && git merge-base --is-ancestor "$BEFORE" HEAD 2>/dev/null; then
+            # Every commit in this push, not only the last one
+            git diff "$BEFORE" HEAD -- . ':(exclude)package-lock.json' ':(exclude)pnpm-lock.yaml' ':(exclude)yarn.lock' > /tmp/changes.diff
           elif git rev-parse HEAD~1 >/dev/null 2>&1; then
+            # New branch or force push: there is no usable "before" commit
             git diff HEAD~1 HEAD -- . ':(exclude)package-lock.json' ':(exclude)pnpm-lock.yaml' ':(exclude)yarn.lock' > /tmp/changes.diff
           else
             git show --format="" HEAD -- . ':(exclude)package-lock.json' ':(exclude)pnpm-lock.yaml' ':(exclude)yarn.lock' > /tmp/changes.diff
@@ -75,11 +80,20 @@ jobs:
           MODEL: ${{ inputs.model }}
         run: |
           OLLAMA_IP=$(echo "$OLLAMA_IP" | tr -d '[:space:]')
-          tailscale ping --c=1 --timeout=5s "$OLLAMA_IP" >/dev/null 2>&1 || true
-          if ! curl -sS --connect-timeout 15 "http://${OLLAMA_IP}:11434/api/tags" >/dev/null; then
-            echo "### Local Ollama Unreachable" >> "$GITHUB_STEP_SUMMARY"
-            echo "Could not reach \`http://${OLLAMA_IP}:11434\`. Ensure your PC (\`deskie\`) is awake, Ollama is running, and Windows Firewall allows TCP 11434 from \`100.64.0.0/10\`." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
+          reachable=false
+          for attempt in 1 2 3; do
+            tailscale ping --c=1 --timeout=5s "$OLLAMA_IP" >/dev/null 2>&1 || true
+            if curl -fsS --connect-timeout 15 --max-time 30 "http://${OLLAMA_IP}:11434/api/tags" >/dev/null; then
+              reachable=true
+              break
+            fi
+            sleep 10
+          done
+          if [ "$reachable" != "true" ]; then
+            echo "### Not reviewed: local Ollama unreachable" >> "$GITHUB_STEP_SUMMARY"
+            echo "Ensure your PC (\`deskie\`) is awake, Ollama is running, and Windows Firewall allows TCP 11434 from \`100.64.0.0/10\`, then re-run this job." >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=Not reviewed::Local Ollama could not be reached, so this change was not reviewed."
+            exit 1
           fi
 
           PROMPT="You are a senior software and security engineer. Review the following git diff concisely.
@@ -96,10 +110,14 @@ jobs:
           jq -n --arg model "$MODEL" --arg prompt "$PROMPT" \
             '{model: $model, prompt: $prompt, stream: false}' > /tmp/payload.json
 
-          curl -sS --max-time 300 -X POST "http://${OLLAMA_IP}:11434/api/generate" \
+          curl -fsS --max-time 300 -X POST "http://${OLLAMA_IP}:11434/api/generate" \
             -H "Content-Type: application/json" \
             -d @/tmp/payload.json \
-            | jq -r '.response // "Error: empty response from Ollama"' > /tmp/review.md
+            | jq -r '.response // empty' > /tmp/review.md
+          if ! grep -q '[^[:space:]]' /tmp/review.md; then
+            echo "::error title=Not reviewed::Ollama returned an empty answer, so this change was not reviewed."
+            exit 1
+          fi
 
           {
             echo "## Qwen Code Review (\`${MODEL}\`)"
